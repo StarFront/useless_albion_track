@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 import discord
@@ -143,7 +143,7 @@ class Activity(commands.Cog):
                 f"En {batallas.mention} necesito ver el canal, enviar mensajes e insertar enlaces.", ephemeral=True
             )
             return
-        self.store.set_channels(interaction.guild_id, killbot.id, batallas.id, datetime.now(UTC))
+        self.store.set_channels(interaction.guild_id, killbot.id, batallas.id, datetime.now(timezone.utc))
         await interaction.response.send_message(
             f"El killbot publicará en {killbot.mention} y los reportes de batallas en {batallas.mention}.",
             ephemeral=True,
@@ -183,7 +183,7 @@ class Activity(commands.Cog):
         if jugador is not None and player_id is None:
             await interaction.response.send_message("Escoge un jugador de la lista.", ephemeral=True)
             return
-        reports = self.tracking.recent_battles(datetime.now(UTC) - BATTLE_HISTORY)
+        reports = self.tracking.recent_battles(datetime.now(timezone.utc) - BATTLE_HISTORY)
         if player_id is not None:
             reports = [report for report in reports if player_id in report["participants"]]
         lines = []
@@ -210,7 +210,7 @@ class Activity(commands.Cog):
     @battles.command(name="participacion", description="Resume batallas, kills y muertes por jugador")
     @app_commands.describe(dias="Días del historial a consultar")
     async def participation(self, interaction: discord.Interaction, dias: app_commands.Range[int, 1, 30] = 30) -> None:
-        reports = self.tracking.recent_battles(datetime.now(UTC) - timedelta(days=dias))
+        reports = self.tracking.recent_battles(datetime.now(timezone.utc) - timedelta(days=dias))
         lines = []
         for player_id, name in self.players.items():
             rows = [report["participants"][player_id] for report in reports if player_id in report["participants"]]

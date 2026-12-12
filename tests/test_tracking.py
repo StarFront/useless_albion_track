@@ -1,13 +1,13 @@
 import tempfile
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import discord
 
-from albion import AlbionClient, battle_report
+from albion import AlbionClient, battle_report, parse_time
 from cogs.activity import Activity
 from config import Settings
 from storage import Store
@@ -39,6 +39,25 @@ def archived_battle(battle_id, when):
     }
 
 
+class TimestampTests(unittest.TestCase):
+    def test_parses_timestamps_from_gameinfo_albionbb_and_albion_battles(self):
+        samples = {
+            "2026-09-26T22:52:37.307301100Z": 307301,
+            "2026-09-26T22:52:37.307Z": 307000,
+            "2026-09-26 22:52:37.307301+00": 307301,
+            "2026-09-26 22:52:37.3+00": 300000,
+            "2026-09-26T17:52:37-05": 0,
+        }
+        for raw, microsecond in samples.items():
+            with self.subTest(raw=raw):
+                expected = datetime(2026, 9, 26, 22, 52, 37, microsecond, tzinfo=timezone.utc)
+                self.assertEqual(parse_time(raw), expected)
+
+    def test_rejects_timestamps_without_timezone(self):
+        with self.assertRaises(ValueError):
+            parse_time("2026-09-26T22:52:37")
+
+
 class TrackingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -48,7 +67,7 @@ class TrackingTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.store.close)
         self.players = {"a": "Alfa", "b": "Beta"}
         self.settings = Settings("", None, self.players, 20, 60, 120)
-        self.now = datetime.now(UTC)
+        self.now = datetime.now(timezone.utc)
 
     async def test_combat_recovers_truncated_feed_and_verifies_player_id(self):
         async def gameinfo(player_id, role):

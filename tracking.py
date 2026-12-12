@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from albion import AlbionClient, AlbionError, combat_ids, combat_time, compact_combat, parse_time
 from config import Settings
@@ -77,7 +77,7 @@ class Tracking:
 
     async def collect_player_combat(self, player_id: str, now: datetime) -> None:
         previous = self.store.last_combat_scan(player_id)
-        since = datetime.fromtimestamp(previous, UTC) if previous is not None else now
+        since = datetime.fromtimestamp(previous, timezone.utc) if previous is not None else now
         lists, failed = await self.player_combat(player_id)
         for rows in lists:
             for event in rows:
@@ -101,7 +101,7 @@ class Tracking:
             self.store.mark_combat_scan(player_id, now)
 
     async def collect_combat(self) -> None:
-        now = datetime.now(UTC)
+        now = datetime.now(timezone.utc)
         results = await asyncio.gather(
             *(self.collect_player_combat(player_id, now) for player_id in self.settings.players),
             return_exceptions=True,
@@ -131,7 +131,7 @@ class Tracking:
         return compact_combat(max(events, key=combat_time)) if events else None
 
     async def collect_battles(self) -> None:
-        now = datetime.now(UTC)
+        now = datetime.now(timezone.utc)
         since = now - BATTLE_HISTORY
         if self.last_battle_scan is not None:
             since = max(since, self.last_battle_scan - BATTLE_OVERLAP)

@@ -18,7 +18,7 @@ Los avisos automáticos empiezan desde el momento en que se configuran los canal
 ## Despliegue en VexyHost
 
 1. Crea una aplicación para Botmeh en Discord Developer Portal. En **Installation → Guild Install**, incluye los scopes `bot` y `applications.commands`. Invítala a tu servidor con los permisos **Ver canales**, **Enviar mensajes**, **Insertar enlaces** y **Adjuntar archivos**. [Guía de Discord](https://docs.discord.com/developers/quick-start/getting-started)
-2. Usa una instancia de VexyHost con Python. En una instancia nueva, elige **Python Generic** en **Discord Bot Installer**. En **Startup**, selecciona **Python 3.12** y pon `bot.py` como archivo de inicio. [Guía de VexyHost](https://help.vexyhost.com/es/discord-hosting/install-python)
+2. Usa una instancia de VexyHost con Python. En una instancia nueva, elige **Python Generic** en **Discord Bot Installer**. En **Startup**, selecciona **Python 3.10 o posterior** y pon `bot.py` como archivo de inicio. [Guía de VexyHost](https://help.vexyhost.com/es/discord-hosting/install-python)
 3. Sube `bot.py`, `albion.py`, `config.py`, `embeds.py`, `killcard.py`, `storage.py`, `tracking.py`, `players.json`, `requirements.txt`, `killbotfoto.jpg` y la carpeta `cogs/` a la raíz de los archivos de la instancia.
 4. Guarda `DISCORD_TOKEN` en el entorno del host o crea un `.env` a partir de `.env.example` en esa misma raíz. Usa el token de la aplicación Botmeh. Puedes fijar `DISCORD_GUILD_ID` al ID de tu servidor para registrar allí los comandos. Con el campo vacío, el registro es global.
 5. Inicia el bot y ejecuta `/configurar canales` en Discord. Usa `/killbot ultimo jugador:Hnaz26` para comprobar la tarjeta y `/batallas recientes` para consultar los reportes que ya se hayan cargado.

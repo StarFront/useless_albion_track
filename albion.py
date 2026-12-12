@@ -28,6 +28,12 @@ class AlbionNotFound(AlbionError):
 
 
 def parse_time(value: str) -> datetime:
+    # Gameinfo usa Z y hasta nanosegundos. Albion Battles usa offsets como +00.
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    elif re.search(r"[+-][0-9]{2}$", value[10:]):
+        value += ":00"
+    value = re.sub(r"\.([0-9]+)", lambda part: "." + part[1][:6].ljust(6, "0"), value, count=1)
     date = datetime.fromisoformat(value)
     if date.utcoffset() is None:
         raise ValueError("La marca de tiempo de Albion no incluye zona horaria.")

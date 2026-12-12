@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from io import BytesIO
 
 import discord
@@ -53,7 +53,7 @@ def battle_embed(report: dict, players: dict[str, str]) -> discord.Embed:
         lines.append(discord.utils.escape_markdown(report["location"]))
     if report.get("status") not in (None, "complete"):
         lines.append("Reporte parcial de Albion Battles.")
-    elif report.get("timeout") and parse_time(report["timeout"]) > datetime.now(UTC):
+    elif report.get("timeout") and parse_time(report["timeout"]) > datetime.now(timezone.utc):
         lines.append("Batalla en curso según Gameinfo.")
     embed = discord.Embed(
         title=f"Batalla #{report['id']}",
