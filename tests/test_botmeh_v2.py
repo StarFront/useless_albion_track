@@ -339,11 +339,11 @@ class VisualsAndComponentsV2Tests(unittest.TestCase):
             ],
             "item_prices": {},
         }
-        self._assert_png(render_combat_card(ev, self.players, BACKGROUND, {}), 1280, 760)
+        self._assert_png(render_combat_card(ev, self.players, BACKGROUND, {}), 1280, 720)
         self._assert_png(render_loot_board(ev, ev["Valuation"], BACKGROUND, {}), 1180, 350)
 
         rep = battle_report(sample_raw_battle(tourist_only=False), self.players, indexed=True)
-        self._assert_png(render_battle_infographic(rep, self.players, BACKGROUND, {}), 1280, 700)
+        self._assert_png(render_battle_infographic(rep, self.players, BACKGROUND, {}), 1280, 680)
 
         p1 = sample_profile("p1", "Hnaz26", ratio=1.96)
         p2 = sample_profile("p2", "LunnaCYA", ratio=0.73, craft=526_000_000)
@@ -358,11 +358,11 @@ class VisualsAndComponentsV2Tests(unittest.TestCase):
                 recent_weapons=["T6_2H_LONGBOW@1", "T8_2H_KNUCKLES_SET2"],
             ),
             1240,
-            760,
+            720,
         )
 
         duel_diag = diagnose_duel(p1, p2)
-        self._assert_png(render_duel_card(p1, p2, duel_diag, BACKGROUND), 1240, 680)
+        self._assert_png(render_duel_card(p1, p2, duel_diag, BACKGROUND), 1240, 650)
 
         awards = compute_squad_awards([p1, p2], [])
         rows = [
@@ -425,8 +425,16 @@ class VisualsAndComponentsV2Tests(unittest.TestCase):
         poll = build_tribunal_poll(diag_c.poll_question, diag_c.poll_options)
         self.assertGreaterEqual(len(poll.answers), 4)
 
-        # Persistent DynamicItems templates
-        self.assertEqual(len(PERSISTENT_DYNAMIC_ITEMS), 9)
+        # Persistent DynamicItems templates (all 15 interactive controls are statelessly persistent)
+        self.assertEqual(len(PERSISTENT_DYNAMIC_ITEMS), 15)
+        for view in (
+            CombatLayoutView(ev, diag_c, "kill.png", self.emojis),
+            BattleLayoutView(rep, self.players, diag_b, "battle.png", self.emojis),
+            BattleBrowserLayoutView(bot_stub, [rep]),
+            CombatHistoryBrowserView(bot_stub, "p1", [ev], 0, diag_c, "hist.png"),
+            CommandCenterLayoutView(bot_stub, 42, gold_price=9935),
+        ):
+            self.assertTrue(view.is_persistent(), f"{type(view).__name__} debe ser 100% persistente")
 
         # GuildConfig & Poll storage persistence
         cfg = GuildConfig(roast_level="despiadado", enable_silver=False, spoiler_humiliation=True)
@@ -435,3 +443,49 @@ class VisualsAndComponentsV2Tests(unittest.TestCase):
         self.assertEqual(loaded, cfg)
         self.store.record_poll(42, "combat", 9001, 555001, datetime.now(timezone.utc))
         self.assertEqual(self.store.get_poll_message_id(42, "combat", 9001), 555001)
+
+
+class Python310TimeoutAndDiskCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_asyncio_timeout_error_is_caught_and_retried_and_icons_degrade_gracefully(self):
+        import asyncio as aio
+
+        calls = 0
+
+        class FakeResponse:
+            status = 200
+            url = SimpleNamespace(path="/test")
+
+            async def __aenter__(self):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise aio.TimeoutError()
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return [{"ok": True}]
+
+            async def read(self):
+                raise aio.TimeoutError()
+
+        fake_session = SimpleNamespace(get=lambda *a, **kw: FakeResponse())
+        with tempfile.TemporaryDirectory() as td:
+            client = AlbionClient(fake_session, icon_cache_dir=Path(td) / "icons")
+            res = await client._get("https://gameinfo.albiononline.com/api/gameinfo/test")
+            self.assertEqual(res, [{"ok": True}])
+            self.assertEqual(calls, 2)
+
+            # Icon timeout never raises — returns None so combat cards still publish
+            icon = await client.item_icon("T6_2H_LONGBOW@1", 2)
+            self.assertIsNone(icon)
+
+            # Disk cache hit works without network
+            sample_png = build_application_emoji_assets(BACKGROUND)["botmeh_fame"]
+            disk_file = client._icon_disk_path("T8_BAG", 1)
+            disk_file.write_bytes(sample_png)
+            client.session = None
+            cached = await client.item_icon("T8_BAG", 1)
+            self.assertEqual(cached, sample_png)

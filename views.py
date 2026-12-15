@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -8,7 +9,7 @@ from typing import TYPE_CHECKING
 import discord
 from discord import ui
 
-from albion import AlbionError, AlbionNotFound, combat_time, parse_time
+from albion import AlbionError, combat_time, parse_time
 from embeds import (
     ANSI_CYAN,
     ANSI_GRAY,
@@ -35,7 +36,6 @@ from satire import (
     compute_squad_awards,
     diagnose_battle,
     diagnose_combat,
-    diagnose_duel,
     diagnose_profile,
     fmt_compact,
     fmt_int,
@@ -64,6 +64,17 @@ def build_tribunal_poll(question: str, options: tuple[str, ...], *, hours: int =
     for idx, opt in enumerate(options[:10]):
         poll.add_answer(text=opt[:55], emoji=POLL_EMOJIS[idx % len(POLL_EMOJIS)])
     return poll
+
+
+async def _reply_error(interaction: discord.Interaction, title: str, body: str) -> None:
+    view = SimpleNoticeLayout(title, body, accent="#fb7185")
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(view=view, ephemeral=True)
+        else:
+            await interaction.response.send_message(view=view, ephemeral=True)
+    except discord.HTTPException:
+        pass
 
 
 # =============================================================================
@@ -217,8 +228,16 @@ class BotmehConfigModal(ui.Modal, title="Configuración Satírica de Botmeh"):
         self.bot.store.set_guild_config(self.guild_id, new_cfg)
 
         channel_note = ""
-        combat_id = self.combat_channel_select.values[0].id if self.combat_channel_select.values else self.bot.store.channel_id(self.guild_id, "combat")
-        battle_id = self.battle_channel_select.values[0].id if self.battle_channel_select.values else self.bot.store.channel_id(self.guild_id, "battle")
+        combat_id = (
+            self.combat_channel_select.values[0].id
+            if self.combat_channel_select.values
+            else self.bot.store.channel_id(self.guild_id, "combat")
+        )
+        battle_id = (
+            self.battle_channel_select.values[0].id
+            if self.battle_channel_select.values
+            else self.bot.store.channel_id(self.guild_id, "battle")
+        )
         if combat_id and battle_id:
             self.bot.store.set_channels(self.guild_id, combat_id, battle_id, datetime.now(timezone.utc))
             channel_note = f"\n📡 **Canales:** Killbot <#{combat_id}> · Batallas <#{battle_id}>"
@@ -248,7 +267,7 @@ class BotmehConfigModal(ui.Modal, title="Configuración Satírica de Botmeh"):
 
 
 # =============================================================================
-# STATELESS PERSISTENT DYNAMIC ITEMS (Survive Bot Restarts Forever!)
+# STATELESS PERSISTENT DYNAMIC ITEMS (ALL Buttons & Selects Never Expire!)
 # =============================================================================
 
 class CombatAutopsyButton(ui.DynamicItem[ui.Button], template=r"bm:ca:(?P<event_id>\d+)"):
@@ -269,18 +288,19 @@ class CombatAutopsyButton(ui.DynamicItem[ui.Button], template=r"bm:ca:(?P<event_
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        event = await bot.tracking.get_combat_event(self.event_id)
-        if not event:
-            await interaction.followup.send(
-                view=SimpleNoticeLayout("Expediente extraviado", "Albion no devolvió datos para este combate.", accent="#fb7185"),
-                ephemeral=True,
-            )
-            return
-        cfg = bot.store.get_guild_config(interaction.guild_id)
-        event = await bot.tracking.enrich_combat(event, enable_silver=cfg.enable_silver)
-        view = CombatAutopsyLayout(event, bot.settings.players, bot.emoji_bank)
-        await interaction.followup.send(view=view, ephemeral=True)
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            event = await bot.tracking.get_combat_event(self.event_id)
+            if not event:
+                await _reply_error(interaction, "Expediente extraviado", "Albion no devolvió datos para este combate.")
+                return
+            cfg = bot.store.get_guild_config(interaction.guild_id)
+            event = await bot.tracking.enrich_combat(event, enable_silver=cfg.enable_silver)
+            view = CombatAutopsyLayout(event, bot.settings.players, bot.emoji_bank)
+            await interaction.followup.send(view=view, ephemeral=True)
+        except Exception:
+            logger.exception("Error en botón Autopsia #%s", self.event_id)
+            await _reply_error(interaction, "Albion tardó demasiado", "Intenta pulsar Autopsia de nuevo en unos segundos.")
 
 
 class CombatLootButton(ui.DynamicItem[ui.Button], template=r"bm:cl:(?P<event_id>\d+)"):
@@ -302,24 +322,26 @@ class CombatLootButton(ui.DynamicItem[ui.Button], template=r"bm:cl:(?P<event_id>
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        event = await bot.tracking.get_combat_event(self.event_id)
-        if not event:
-            await interaction.followup.send(
-                view=SimpleNoticeLayout("Mochila no encontrada", "No se pudo recuperar el inventario de este evento.", accent="#fb7185"),
-                ephemeral=True,
-            )
-            return
-        event = await bot.tracking.enrich_combat(event, enable_silver=True)
-        valuation = event.get("Valuation") or {}
-        png = await bot.cards.build_loot(event, valuation)
-        filename = f"botin-{self.event_id}.png"
-        view = CombatLootLayout(event, valuation, filename, bot.emoji_bank)
-        file = discord.File(BytesIO(png), filename=filename)
+        file = None
         try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            event = await bot.tracking.get_combat_event(self.event_id)
+            if not event:
+                await _reply_error(interaction, "Mochila no encontrada", "No se pudo recuperar el inventario de este evento.")
+                return
+            event = await bot.tracking.enrich_combat(event, enable_silver=True)
+            valuation = event.get("Valuation") or {}
+            png = await bot.cards.build_loot(event, valuation)
+            filename = f"botin-{self.event_id}.png"
+            view = CombatLootLayout(event, valuation, filename, bot.emoji_bank)
+            file = discord.File(BytesIO(png), filename=filename)
             await interaction.followup.send(view=view, file=file, ephemeral=True)
+        except Exception:
+            logger.exception("Error en botón Botín #%s", self.event_id)
+            await _reply_error(interaction, "Error cargando el botín", "La fuente de iconos o mercado de Albion tardó demasiado.")
         finally:
-            file.close()
+            if file is not None:
+                file.close()
 
 
 class CombatRivalButton(ui.DynamicItem[ui.Button], template=r"bm:cr:(?P<event_id>\d+)"):
@@ -340,43 +362,41 @@ class CombatRivalButton(ui.DynamicItem[ui.Button], template=r"bm:cr:(?P<event_id
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        event = await bot.tracking.get_combat_event(self.event_id)
-        if not event:
-            await interaction.followup.send(
-                view=SimpleNoticeLayout("Sin datos del rival", "No se pudo recuperar el evento.", accent="#fb7185"),
-                ephemeral=True,
-            )
-            return
-        killer = event.get("Killer") or {}
-        victim = event.get("Victim") or {}
-        target = victim if killer.get("Id") in bot.settings.players and victim.get("Id") not in bot.settings.players else killer
-        target_id = target.get("Id")
-        if not target_id:
-            await interaction.followup.send(
-                view=SimpleNoticeLayout("Identidad oculta", "Albion no incluyó ID de personaje para este rival.", accent="#fbbf24"),
-                ephemeral=True,
-            )
-            return
+        file = None
         try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            event = await bot.tracking.get_combat_event(self.event_id)
+            if not event:
+                await _reply_error(interaction, "Sin datos del rival", "No se pudo recuperar el evento.")
+                return
+            killer = event.get("Killer") or {}
+            victim = event.get("Victim") or {}
+            target = (
+                victim
+                if killer.get("Id") in bot.settings.players and victim.get("Id") not in bot.settings.players
+                else killer
+            )
+            target_id = target.get("Id")
+            if not target_id:
+                await _reply_error(interaction, "Identidad oculta", "Albion no incluyó el ID de este rival.")
+                return
             profile = await bot.albion.player_profile(target_id)
-        except AlbionError:
-            await interaction.followup.send(
-                view=SimpleNoticeLayout("Gameinfo sin respuesta", "No se pudo consultar el expediente del rival ahora.", accent="#fb7185"),
-                ephemeral=True,
-            )
-            return
-        cfg = bot.store.get_guild_config(interaction.guild_id)
-        diag = diagnose_profile(profile, roast_level=cfg.roast_level)
-        weapon = ((target.get("Equipment") or {}).get("MainHand") or {}).get("Type")
-        png = await bot.cards.build_dossier(profile, diag, recent_weapons=[weapon] if weapon else [])
-        filename = f"rival-{target_id}.png"
-        view = DossierLayoutView(profile, diag, filename, bot.emoji_bank, subtitle="INTELIGENCIA DE RIVAL EN VIVO")
-        file = discord.File(BytesIO(png), filename=filename)
-        try:
+            cfg = bot.store.get_guild_config(interaction.guild_id)
+            diag = diagnose_profile(profile, roast_level=cfg.roast_level)
+            weapon = ((target.get("Equipment") or {}).get("MainHand") or {}).get("Type")
+            png = await bot.cards.build_dossier(profile, diag, recent_weapons=[weapon] if weapon else [])
+            filename = f"rival-{target_id}.png"
+            view = DossierLayoutView(profile, diag, filename, bot.emoji_bank, subtitle="INTELIGENCIA DE RIVAL EN VIVO")
+            file = discord.File(BytesIO(png), filename=filename)
             await interaction.followup.send(view=view, file=file, ephemeral=True)
+        except AlbionError:
+            await _reply_error(interaction, "Gameinfo sin respuesta", "Albion tardó demasiado en entregar el perfil del rival.")
+        except Exception:
+            logger.exception("Error en botón Rival #%s", self.event_id)
+            await _reply_error(interaction, "Fallo consultando al rival", "Intenta de nuevo en unos segundos.")
         finally:
-            file.close()
+            if file is not None:
+                file.close()
 
 
 class CombatPollButton(ui.DynamicItem[ui.Button], template=r"bm:cp:(?P<event_id>\d+)"):
@@ -397,37 +417,33 @@ class CombatPollButton(ui.DynamicItem[ui.Button], template=r"bm:cp:(?P<event_id>
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        guild_id = interaction.guild_id or 0
-        cfg = bot.store.get_guild_config(guild_id)
-        if not cfg.enable_polls:
-            await interaction.response.send_message(
-                view=SimpleNoticeLayout("Tribunal desactivado", "Un administrador desactivó las encuestas en `/configurar panel`.", accent="#fbbf24"),
-                ephemeral=True,
-            )
-            return
-        existing_msg = bot.store.get_poll_message_id(guild_id, "combat", self.event_id)
-        if existing_msg:
-            await interaction.response.send_message(
-                view=SimpleNoticeLayout(
-                    "Juicio ya abierto",
-                    f"Ya existe un Tribunal abierto para el evento **#{self.event_id}**.",
-                    accent="#fbbf24",
-                ),
-                ephemeral=True,
-            )
-            return
-        if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
-            await interaction.response.send_message("Solo puedo abrir un Tribunal dentro de un canal de texto.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True)
-        event = await bot.tracking.get_combat_event(self.event_id)
-        if not event:
-            await interaction.followup.send("No encontré los datos del evento para abrir juicio.", ephemeral=True)
-            return
-        diag = diagnose_combat(event, bot.settings.players, roast_level=cfg.roast_level)
-        poll = build_tribunal_poll(diag.poll_question, diag.poll_options, hours=24)
         try:
-            msg = await interaction.channel.send(poll=poll)
+            guild_id = interaction.guild_id or 0
+            cfg = bot.store.get_guild_config(guild_id)
+            if not cfg.enable_polls:
+                await interaction.response.send_message(
+                    view=SimpleNoticeLayout("Tribunal desactivado", "Las encuestas están desactivadas en `/configurar panel`.", accent="#fbbf24"),
+                    ephemeral=True,
+                )
+                return
+            if bot.store.get_poll_message_id(guild_id, "combat", self.event_id):
+                await interaction.response.send_message(
+                    view=SimpleNoticeLayout("Juicio ya abierto", f"Ya existe un Tribunal abierto para el evento **#{self.event_id}**.", accent="#fbbf24"),
+                    ephemeral=True,
+                )
+                return
+            channel = interaction.channel or (bot.get_channel(interaction.channel_id) if interaction.channel_id else None)
+            if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.PartialMessageable)):
+                await _reply_error(interaction, "Canal no compatible", "Solo puedo publicar encuestas en un canal de texto.")
+                return
+            await interaction.response.defer(ephemeral=True)
+            event = await bot.tracking.get_combat_event(self.event_id)
+            if not event:
+                await _reply_error(interaction, "Evento no disponible", "No encontré los datos del evento para abrir juicio.")
+                return
+            diag = diagnose_combat(event, bot.settings.players, roast_level=cfg.roast_level)
+            poll = build_tribunal_poll(diag.poll_question, diag.poll_options, hours=24)
+            msg = await channel.send(poll=poll)
             bot.store.record_poll(guild_id, "combat", self.event_id, msg.id, datetime.now(timezone.utc))
             await interaction.followup.send(
                 view=SimpleNoticeLayout(
@@ -438,7 +454,10 @@ class CombatPollButton(ui.DynamicItem[ui.Button], template=r"bm:cp:(?P<event_id>
                 ephemeral=True,
             )
         except discord.HTTPException as exc:
-            await interaction.followup.send(f"No tengo permiso para publicar encuestas aquí ({exc.status}).", ephemeral=True)
+            await _reply_error(interaction, "Sin permiso para encuestas", f"Discord rechazó publicar la encuesta en este canal ({exc.status}).")
+        except Exception:
+            logger.exception("Error en botón Tribunal #%s", self.event_id)
+            await _reply_error(interaction, "Error abriendo Tribunal", "Intenta de nuevo en unos segundos.")
 
 
 class BattleLeadersButton(ui.DynamicItem[ui.Button], template=r"bm:bl:(?P<battle_id>\d+)"):
@@ -459,14 +478,14 @@ class BattleLeadersButton(ui.DynamicItem[ui.Button], template=r"bm:bl:(?P<battle
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
             report = await bot.tracking.get_battle_report(self.battle_id)
-        except AlbionError:
-            await interaction.followup.send("No pude consultar esta batalla ahora.", ephemeral=True)
-            return
-        view = BattleLeadersLayout(report, bot.settings.players, bot.emoji_bank)
-        await interaction.followup.send(view=view, ephemeral=True)
+            view = BattleLeadersLayout(report, bot.settings.players, bot.emoji_bank)
+            await interaction.followup.send(view=view, ephemeral=True)
+        except Exception:
+            logger.exception("Error en botón MVPs batalla #%s", self.battle_id)
+            await _reply_error(interaction, "Batalla no disponible", "Albion Battles no respondió a tiempo. Intenta en unos segundos.")
 
 
 class BattleGuildsButton(ui.DynamicItem[ui.Button], template=r"bm:bg:(?P<battle_id>\d+)"):
@@ -487,14 +506,14 @@ class BattleGuildsButton(ui.DynamicItem[ui.Button], template=r"bm:bg:(?P<battle_
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
             report = await bot.tracking.get_battle_report(self.battle_id)
-        except AlbionError:
-            await interaction.followup.send("No pude consultar esta batalla ahora.", ephemeral=True)
-            return
-        view = BattleGuildsLayout(report, bot.emoji_bank)
-        await interaction.followup.send(view=view, ephemeral=True)
+            view = BattleGuildsLayout(report, bot.emoji_bank)
+            await interaction.followup.send(view=view, ephemeral=True)
+        except Exception:
+            logger.exception("Error en botón Gremios batalla #%s", self.battle_id)
+            await _reply_error(interaction, "Batalla no disponible", "No pude consultar los gremios de esta batalla ahora.")
 
 
 class BattleFileButton(ui.DynamicItem[ui.Button], template=r"bm:bf:(?P<battle_id>\d+)"):
@@ -515,22 +534,23 @@ class BattleFileButton(ui.DynamicItem[ui.Button], template=r"bm:bf:(?P<battle_id
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        file = None
         try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
             report = await bot.tracking.get_battle_report(self.battle_id)
-        except AlbionError:
-            await interaction.followup.send("No pude generar el expediente de esta batalla.", ephemeral=True)
-            return
-        cfg = bot.store.get_guild_config(interaction.guild_id)
-        diag = diagnose_battle(report, bot.settings.players, roast_level=cfg.roast_level, enable_tourist_alert=cfg.enable_tourist_alert)
-        md_bytes = build_battle_dossier_markdown(report, bot.settings.players, diag)
-        filename = f"expediente-batalla-{self.battle_id}.md"
-        view = BattleFileLayout(report, filename, bot.emoji_bank)
-        file = discord.File(BytesIO(md_bytes), filename=filename)
-        try:
+            cfg = bot.store.get_guild_config(interaction.guild_id)
+            diag = diagnose_battle(report, bot.settings.players, roast_level=cfg.roast_level, enable_tourist_alert=cfg.enable_tourist_alert)
+            md_bytes = build_battle_dossier_markdown(report, bot.settings.players, diag)
+            filename = f"expediente-batalla-{self.battle_id}.md"
+            view = BattleFileLayout(report, filename, bot.emoji_bank)
+            file = discord.File(BytesIO(md_bytes), filename=filename)
             await interaction.followup.send(view=view, file=file, ephemeral=True)
+        except Exception:
+            logger.exception("Error en botón Expediente batalla #%s", self.battle_id)
+            await _reply_error(interaction, "No se pudo generar el expediente", "Intenta de nuevo en unos segundos.")
         finally:
-            file.close()
+            if file is not None:
+                file.close()
 
 
 class BattlePollButton(ui.DynamicItem[ui.Button], template=r"bm:bp:(?P<battle_id>\d+)"):
@@ -551,40 +571,40 @@ class BattlePollButton(ui.DynamicItem[ui.Button], template=r"bm:bp:(?P<battle_id
 
     async def callback(self, interaction: discord.Interaction) -> None:
         bot: Botmeh = interaction.client  # type: ignore[assignment]
-        guild_id = interaction.guild_id or 0
-        cfg = bot.store.get_guild_config(guild_id)
-        if not cfg.enable_polls:
-            await interaction.response.send_message(
-                view=SimpleNoticeLayout("Tribunal desactivado", "Las encuestas están desactivadas en `/configurar panel`.", accent="#fbbf24"),
-                ephemeral=True,
-            )
-            return
-        if bot.store.get_poll_message_id(guild_id, "battle", self.battle_id):
-            await interaction.response.send_message(
-                view=SimpleNoticeLayout("Juicio ya abierto", f"Ya existe una encuesta para la batalla **#{self.battle_id}**.", accent="#fbbf24"),
-                ephemeral=True,
-            )
-            return
-        if not isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
-            await interaction.response.send_message("Solo puedo publicar encuestas en canales de texto.", ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True)
         try:
+            guild_id = interaction.guild_id or 0
+            cfg = bot.store.get_guild_config(guild_id)
+            if not cfg.enable_polls:
+                await interaction.response.send_message(
+                    view=SimpleNoticeLayout("Tribunal desactivado", "Las encuestas están desactivadas en `/configurar panel`.", accent="#fbbf24"),
+                    ephemeral=True,
+                )
+                return
+            if bot.store.get_poll_message_id(guild_id, "battle", self.battle_id):
+                await interaction.response.send_message(
+                    view=SimpleNoticeLayout("Juicio ya abierto", f"Ya existe una encuesta para la batalla **#{self.battle_id}**.", accent="#fbbf24"),
+                    ephemeral=True,
+                )
+                return
+            channel = interaction.channel or (bot.get_channel(interaction.channel_id) if interaction.channel_id else None)
+            if not isinstance(channel, (discord.TextChannel, discord.Thread, discord.PartialMessageable)):
+                await _reply_error(interaction, "Canal no compatible", "Solo puedo publicar encuestas en canales de texto.")
+                return
+            await interaction.response.defer(ephemeral=True)
             report = await bot.tracking.get_battle_report(self.battle_id)
-        except AlbionError:
-            await interaction.followup.send("No pude cargar la batalla para abrir el juicio.", ephemeral=True)
-            return
-        diag = diagnose_battle(report, bot.settings.players, roast_level=cfg.roast_level)
-        poll = build_tribunal_poll(diag.poll_question, diag.poll_options, hours=24)
-        try:
-            msg = await interaction.channel.send(poll=poll)
+            diag = diagnose_battle(report, bot.settings.players, roast_level=cfg.roast_level)
+            poll = build_tribunal_poll(diag.poll_question, diag.poll_options, hours=24)
+            msg = await channel.send(poll=poll)
             bot.store.record_poll(guild_id, "battle", self.battle_id, msg.id, datetime.now(timezone.utc))
             await interaction.followup.send(
                 view=SimpleNoticeLayout(f"{bot.emoji_bank.gato} Juicio ZvZ publicado", f"Encuesta abierta para la batalla **#{self.battle_id}**.", accent="#34d399"),
                 ephemeral=True,
             )
         except discord.HTTPException as exc:
-            await interaction.followup.send(f"No tengo permiso para publicar encuestas aquí ({exc.status}).", ephemeral=True)
+            await _reply_error(interaction, "Sin permiso para encuestas", f"No pude publicar la encuesta aquí ({exc.status}).")
+        except Exception:
+            logger.exception("Error en botón Juicio ZvZ #%s", self.battle_id)
+            await _reply_error(interaction, "Error abriendo Juicio ZvZ", "Intenta de nuevo en unos segundos.")
 
 
 class OpenConfigModalButton(ui.DynamicItem[ui.Button], template=r"bm:cfg"):
@@ -606,14 +626,267 @@ class OpenConfigModalButton(ui.DynamicItem[ui.Button], template=r"bm:cfg"):
         if interaction.guild_id is None:
             await interaction.response.send_message("Este panel solo funciona dentro de un servidor.", ephemeral=True)
             return
-        perms = interaction.permissions
-        if not perms.manage_guild:
+        if not interaction.permissions.manage_guild:
             await interaction.response.send_message(
                 "Necesitas el permiso **Gestionar servidor** para abrir la configuración.", ephemeral=True
             )
             return
         bot: Botmeh = interaction.client  # type: ignore[assignment]
         await interaction.response.send_modal(BotmehConfigModal(bot, interaction.guild_id))
+
+
+class SquadTabButton(ui.DynamicItem[ui.Button], template=r"bm:sq:(?P<mode>zvz|career|shame):(?P<days>\d+)"):
+    def __init__(self, mode: str, days: int, *, active: bool = False):
+        labels = {
+            "zvz": (f"ZvZ ({days}d)", "⚔️"),
+            "career": ("Carrera PvP", "👑"),
+            "shame": ("Muro de Vergüenza", "💸"),
+        }
+        label, emoji = labels.get(mode, ("Ranking", "🏆"))
+        super().__init__(
+            ui.Button(
+                label=label,
+                emoji=emoji,
+                style=discord.ButtonStyle.primary if active else discord.ButtonStyle.secondary,
+                custom_id=f"bm:sq:{mode}:{days}",
+            )
+        )
+        self.mode = mode
+        self.days = days
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: ui.Button, match) -> SquadTabButton:
+        return cls(match["mode"], int(match["days"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot: Botmeh = interaction.client  # type: ignore[assignment]
+        file = None
+        try:
+            await interaction.response.defer()
+            view, file = await build_squad_board_response(bot, mode=self.mode, days=self.days)
+            await interaction.edit_original_response(view=view, attachments=[file])
+        except Exception:
+            logger.exception("Error cambiando pestaña de salón (%s)", self.mode)
+            await _reply_error(interaction, "Albion tardó en responder", "Intenta cambiar de pestaña de nuevo en unos segundos.")
+        finally:
+            if file is not None:
+                file.close()
+
+
+class CombatHistoryStepButton(
+    ui.DynamicItem[ui.Button],
+    template=r"bm:chs:(?P<dir>prev|next):(?P<pid>[\w-]{1,25}):(?P<idx>\d+)",
+):
+    def __init__(self, direction: str, player_id: str, target_idx: int, *, disabled: bool = False):
+        is_prev = direction == "prev"
+        super().__init__(
+            ui.Button(
+                label="Anterior" if is_prev else "Siguiente",
+                emoji="◀️" if is_prev else "▶️",
+                style=discord.ButtonStyle.secondary,
+                disabled=disabled,
+                custom_id=f"bm:chs:{direction}:{player_id}:{max(0, target_idx)}",
+            )
+        )
+        self.direction = direction
+        self.player_id = player_id
+        self.target_idx = target_idx
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: ui.Button, match) -> CombatHistoryStepButton:
+        return cls(match["dir"], match["pid"], int(match["idx"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await _render_history_page(interaction, self.player_id, target_index=self.target_idx, target_event_id=None)
+
+
+class CombatHistorySelect(ui.DynamicItem[ui.Select], template=r"bm:chsel:(?P<pid>[\w-]{1,25})"):
+    def __init__(self, player_id: str, options: list[discord.SelectOption] | None = None):
+        super().__init__(
+            ui.Select(
+                custom_id=f"bm:chsel:{player_id}",
+                placeholder="Saltar a otro combate del historial...",
+                options=options or [discord.SelectOption(label="Cargando...", value="0:0")],
+            )
+        )
+        self.player_id = player_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: ui.Select, match) -> CombatHistorySelect:
+        return cls(match["pid"], options=list(getattr(item, "options", [])) or None)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        raw = self.item.values[0] if self.item.values else "0:0"
+        parts = raw.split(":", 1)
+        idx = int(parts[0]) if parts[0].isdigit() else 0
+        ev_id = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() and int(parts[1]) > 0 else None
+        await _render_history_page(interaction, self.player_id, target_index=idx, target_event_id=ev_id)
+
+
+async def _render_history_page(
+    interaction: discord.Interaction,
+    player_id: str,
+    *,
+    target_index: int,
+    target_event_id: int | None,
+) -> None:
+    bot: Botmeh = interaction.client  # type: ignore[assignment]
+    if player_id not in bot.settings.players:
+        await _reply_error(interaction, "Jugador no registrado", "Ese jugador ya no está en la lista vigilada.")
+        return
+    file = None
+    try:
+        await interaction.response.defer()
+        events = await bot.tracking.player_combat_history(player_id, limit=15)
+        if not events:
+            await _reply_error(interaction, "Sin combates", "No hay combates disponibles en el archivo.")
+            return
+        index = max(0, min(len(events) - 1, target_index))
+        if target_event_id:
+            matched = next((i for i, ev in enumerate(events) if int(ev["EventId"]) == target_event_id), None)
+            if matched is not None:
+                index = matched
+        cfg = bot.store.get_guild_config(interaction.guild_id)
+        event = await bot.tracking.enrich_combat(events[index], enable_silver=cfg.enable_silver)
+        events[index] = event
+        diag = diagnose_combat(event, bot.settings.players, roast_level=cfg.roast_level)
+        png = await bot.cards.build_combat(event, diag)
+        filename = f"hist-{event['EventId']}.png"
+        view = CombatHistoryBrowserView(bot, player_id, events, index, diag, filename)
+        file = discord.File(BytesIO(png), filename=filename)
+        await interaction.edit_original_response(view=view, attachments=[file])
+    except Exception:
+        logger.exception("Error navegando historial de %s", player_id)
+        await _reply_error(interaction, "Albion tardó en responder", "Intenta cambiar de combate de nuevo en unos segundos.")
+    finally:
+        if file is not None:
+            file.close()
+
+
+class BattleBrowserSelect(ui.DynamicItem[ui.Select], template=r"bm:bbsel"):
+    def __init__(self, options: list[discord.SelectOption] | None = None):
+        super().__init__(
+            ui.Select(
+                custom_id="bm:bbsel",
+                placeholder="Selecciona una batalla para abrir su Sala de Guerra...",
+                options=options or [discord.SelectOption(label="Batalla", value="0")],
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: ui.Select, match) -> BattleBrowserSelect:
+        return cls(options=list(getattr(item, "options", [])) or None)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot: Botmeh = interaction.client  # type: ignore[assignment]
+        raw = self.item.values[0] if self.item.values else ""
+        if not raw.isdigit() or int(raw) == 0:
+            return
+        battle_id = int(raw)
+        file = None
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            report = await bot.tracking.get_battle_report(battle_id)
+            cfg = bot.store.get_guild_config(interaction.guild_id)
+            diag = diagnose_battle(report, bot.settings.players, roast_level=cfg.roast_level, enable_tourist_alert=cfg.enable_tourist_alert)
+            png = await bot.cards.build_battle(report, diag)
+            filename = f"batalla-{battle_id}.png"
+            view = BattleLayoutView(report, bot.settings.players, diag, filename, bot.emoji_bank, include_poll=cfg.enable_polls)
+            file = discord.File(BytesIO(png), filename=filename)
+            await interaction.followup.send(view=view, file=file, ephemeral=True)
+        except Exception:
+            logger.exception("Error abriendo batalla #%s desde selector", battle_id)
+            await _reply_error(interaction, "No se pudo abrir la batalla", "Albion Battles tardó demasiado. Intenta de nuevo.")
+        finally:
+            if file is not None:
+                file.close()
+
+
+class PanelPlayerSelect(ui.DynamicItem[ui.Select], template=r"bm:pnsel"):
+    def __init__(self, players: dict[str, str] | None = None, options: list[discord.SelectOption] | None = None):
+        built_options = options or [
+            discord.SelectOption(label=name, value=pid, description="Ver radiografía forense, arquetipo y veredicto")
+            for pid, name in (players or {"none": "Jugador"}).items()
+        ][:25]
+        super().__init__(
+            ui.Select(
+                custom_id="bm:pnsel",
+                placeholder="🔍 Abrir expediente visual instantáneo de un jugador...",
+                options=built_options,
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: ui.Select, match) -> PanelPlayerSelect:
+        return cls(options=list(getattr(item, "options", [])) or None)
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot: Botmeh = interaction.client  # type: ignore[assignment]
+        pid = self.item.values[0] if self.item.values else ""
+        if pid not in bot.settings.players:
+            await _reply_error(interaction, "Jugador inválido", "Selecciona un jugador activo de la lista.")
+            return
+        file = None
+        try:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            profile = await bot.albion.player_profile(pid)
+            zvz_rows = {r["id"]: r for r in bot.tracking.squad_battle_summary(30)}
+            history = bot.store.player_recent_combats(pid, limit=12)
+            weapons = []
+            for ev in history:
+                side = ev["Killer"] if (ev.get("Killer") or {}).get("Id") == pid else ev["Victim"]
+                mh = ((side.get("Equipment") or {}).get("MainHand") or {}).get("Type")
+                if mh:
+                    weapons.append(mh)
+            cfg = bot.store.get_guild_config(interaction.guild_id)
+            diag = diagnose_profile(profile, zvz_rows.get(pid), weapons, roast_level=cfg.roast_level)
+            png = await bot.cards.build_dossier(profile, diag, battle_summary=zvz_rows.get(pid), recent_weapons=weapons)
+            filename = f"expediente-{pid}.png"
+            view = DossierLayoutView(profile, diag, filename, bot.emoji_bank)
+            file = discord.File(BytesIO(png), filename=filename)
+            await interaction.followup.send(view=view, file=file, ephemeral=True)
+        except Exception:
+            logger.exception("Error abriendo expediente de %s desde panel", pid)
+            await _reply_error(interaction, "Gameinfo sin respuesta", "Albion tardó demasiado en entregar el perfil. Intenta en unos segundos.")
+        finally:
+            if file is not None:
+                file.close()
+
+
+class PanelActionButton(ui.DynamicItem[ui.Button], template=r"bm:pan:(?P<act>salon|battles|zvz)"):
+    def __init__(self, action: str):
+        meta = {
+            "salon": ("Salón de Infamia", "🏆", discord.ButtonStyle.primary),
+            "battles": ("Últimas Batallas", "⚔️", discord.ButtonStyle.secondary),
+            "zvz": ("ZvZ 30d", "📊", discord.ButtonStyle.secondary),
+        }
+        label, emoji, style = meta[action]
+        super().__init__(ui.Button(label=label, emoji=emoji, style=style, custom_id=f"bm:pan:{action}"))
+        self.action = action
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: ui.Button, match) -> PanelActionButton:
+        return cls(match["act"])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        bot: Botmeh = interaction.client  # type: ignore[assignment]
+        file = None
+        try:
+            if self.action == "battles":
+                reports = bot.tracking.recent_battles(datetime.now(timezone.utc) - BATTLE_HISTORY)
+                view = BattleBrowserLayoutView(bot, reports)
+                await interaction.response.send_message(view=view, ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            mode = "zvz" if self.action == "zvz" else "career"
+            view, file = await build_squad_board_response(bot, mode=mode, days=30)
+            await interaction.followup.send(view=view, file=file, ephemeral=True)
+        except Exception:
+            logger.exception("Error en botón de panel (%s)", self.action)
+            await _reply_error(interaction, "Fallo consultando datos", "Intenta pulsar el botón de nuevo en unos segundos.")
+        finally:
+            if file is not None:
+                file.close()
 
 
 PERSISTENT_DYNAMIC_ITEMS = (
@@ -626,11 +899,17 @@ PERSISTENT_DYNAMIC_ITEMS = (
     BattleFileButton,
     BattlePollButton,
     OpenConfigModalButton,
+    SquadTabButton,
+    CombatHistoryStepButton,
+    CombatHistorySelect,
+    BattleBrowserSelect,
+    PanelPlayerSelect,
+    PanelActionButton,
 )
 
 
 # =============================================================================
-# COMPONENTS V2 LAYOUT VIEWS
+# COMPONENTS V2 LAYOUT VIEWS (ALL timeout=None & 100% Persistent!)
 # =============================================================================
 
 class SimpleNoticeLayout(ui.LayoutView):
@@ -671,10 +950,7 @@ class CombatLayoutView(ui.LayoutView):
             buttons.append(CombatPollButton(event_id))
         buttons.append(ui.Button(label="Killboard", style=discord.ButtonStyle.link, url=kill_url(event_id)))
 
-        header = (
-            f"## {badge_emoji} {diag.headline}\n"
-            f"{tags_line} · {ts}"
-        )
+        header = f"## {badge_emoji} {diag.headline}\n{tags_line} · {ts}"
         body = (
             f"{emoji_bank.gato} {diag.chronicle}\n"
             f"{combat_ansi_telemetry(event, diag)}\n"
@@ -976,10 +1252,6 @@ class DuelLayoutView(ui.LayoutView):
         )
 
 
-# =============================================================================
-# INTERACTIVE MULTI-TAB VIEWS (Hall of Shame, Combat History, Battle Browser, /panel HQ)
-# =============================================================================
-
 class SquadBoardLayoutView(ui.LayoutView):
     def __init__(
         self,
@@ -993,20 +1265,8 @@ class SquadBoardLayoutView(ui.LayoutView):
         filename: str,
         accent: str = "#fbbf24",
     ):
-        super().__init__(timeout=300)
-        self.bot = bot
-        self.mode = mode
-        self.days = days
-
+        super().__init__(timeout=None)
         awards_block = "\n".join(f"• **{a}** → **{discord.utils.escape_markdown(w)}** ({m})" for a, w, m in awards) or "_Sin premios todavía._"
-
-        btn_zvz = ui.Button(label=f"ZvZ ({days}d)", emoji="⚔️", style=discord.ButtonStyle.primary if mode == "zvz" else discord.ButtonStyle.secondary)
-        btn_career = ui.Button(label="Carrera PvP", emoji="👑", style=discord.ButtonStyle.primary if mode == "career" else discord.ButtonStyle.secondary)
-        btn_shame = ui.Button(label="Muro de Vergüenza", emoji="💸", style=discord.ButtonStyle.primary if mode == "shame" else discord.ButtonStyle.secondary)
-
-        btn_zvz.callback = self._make_switcher("zvz")
-        btn_career.callback = self._make_switcher("career")
-        btn_shame.callback = self._make_switcher("shame")
 
         self.add_item(
             ui.Container(
@@ -1014,31 +1274,48 @@ class SquadBoardLayoutView(ui.LayoutView):
                 ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{filename}", description=title)),
                 ui.TextDisplay(_clip(f"### 🏆 Premios y Sentencias Activas\n{awards_block}")),
                 ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
-                ui.ActionRow(btn_zvz, btn_career, btn_shame),
+                ui.ActionRow(
+                    SquadTabButton("zvz", days, active=mode == "zvz"),
+                    SquadTabButton("career", days, active=mode == "career"),
+                    SquadTabButton("shame", days, active=mode == "shame"),
+                ),
                 accent_colour=_accent(accent),
             )
         )
 
-    def _make_switcher(self, target_mode: str):
-        async def _callback(interaction: discord.Interaction) -> None:
-            await interaction.response.defer()
-            view, file = await build_squad_board_response(self.bot, mode=target_mode, days=self.days)
-            try:
-                await interaction.edit_original_response(view=view, attachments=[file])
-            finally:
-                file.close()
-
-        return _callback
-
 
 async def build_squad_board_response(bot: Botmeh, *, mode: str = "career", days: int = 30) -> tuple[SquadBoardLayoutView, discord.File]:
     zvz = bot.tracking.squad_battle_summary(days=days)
+    zvz_map = {r["id"]: r for r in zvz}
+
+    pids = list(bot.settings.players.keys())
+    fetched = await asyncio.gather(*(bot.albion.player_profile(pid) for pid in pids), return_exceptions=True)
     profiles = []
-    for pid in bot.settings.players:
-        try:
-            profiles.append(await bot.albion.player_profile(pid))
-        except AlbionError:
-            pass
+    for pid, res in zip(pids, fetched, strict=True):
+        if isinstance(res, dict):
+            profiles.append(res)
+        else:
+            # Fallback si Gameinfo está temporalmente caído para algún jugador
+            z = zvz_map.get(pid) or {}
+            profiles.append(
+                {
+                    "id": pid,
+                    "name": bot.settings.players[pid],
+                    "guild": z.get("guild"),
+                    "alliance": None,
+                    "kill_fame": z.get("fame", 0),
+                    "death_fame": 0,
+                    "fame_ratio": 1.0,
+                    "pve_total": 0,
+                    "pve_breakdown": {},
+                    "gathering_total": 0,
+                    "crafting_total": 0,
+                    "fishing_fame": 0,
+                    "farming_fame": 0,
+                    "crystal_league": 0,
+                }
+            )
+
     awards = compute_squad_awards(profiles, zvz)
 
     if mode == "zvz":
@@ -1063,7 +1340,6 @@ async def build_squad_board_response(bot: Botmeh, *, mode: str = "career", days:
         accent = "#38bdf8"
     elif mode == "shame":
         ordered = sorted(profiles, key=lambda p: (p["death_fame"], -p["fame_ratio"]), reverse=True)
-        zvz_map = {r["id"]: r for r in zvz}
         rows = [
             {
                 "name": p["name"],
@@ -1085,7 +1361,6 @@ async def build_squad_board_response(bot: Botmeh, *, mode: str = "career", days:
         accent = "#fb7185"
     else:
         ordered = sorted(profiles, key=lambda p: (p["kill_fame"], p["fame_ratio"]), reverse=True)
-        zvz_map = {r["id"]: r for r in zvz}
         rows = [
             {
                 "name": p["name"],
@@ -1120,18 +1395,9 @@ async def build_squad_board_response(bot: Botmeh, *, mode: str = "career", days:
 
 class CombatHistoryBrowserView(ui.LayoutView):
     def __init__(self, bot: Botmeh, player_id: str, events: list[dict], index: int, diag: CombatDiagnosis, filename: str):
-        super().__init__(timeout=300)
-        self.bot = bot
-        self.player_id = player_id
-        self.events = events
-        self.index = index
+        super().__init__(timeout=None)
         event = events[index]
         event_id = int(event["EventId"])
-
-        prev_btn = ui.Button(label="Anterior", emoji="◀️", style=discord.ButtonStyle.secondary, disabled=index <= 0)
-        next_btn = ui.Button(label="Siguiente", emoji="▶️", style=discord.ButtonStyle.secondary, disabled=index >= len(events) - 1)
-        prev_btn.callback = self._make_step(index - 1)
-        next_btn.callback = self._make_step(index + 1)
 
         options = []
         for idx, ev in enumerate(events[:15]):
@@ -1141,13 +1407,11 @@ class CombatHistoryBrowserView(ui.LayoutView):
             options.append(
                 discord.SelectOption(
                     label=f"{idx + 1}. [{kind}] {k} → {v}"[:100],
-                    value=str(idx),
+                    value=f"{idx}:{ev['EventId']}",
                     description=f"{fmt_compact(ev.get('TotalVictimKillFame', 0))} fama · #{ev['EventId']}"[:100],
                     default=idx == index,
                 )
             )
-        picker = ui.Select(placeholder="Saltar a otro combate del historial...", options=options)
-        picker.callback = self._on_pick
 
         header = (
             f"## {bot.emoji_bank.gato} Historial de {bot.settings.players[player_id]} ({index + 1}/{len(events)})\n"
@@ -1160,10 +1424,10 @@ class CombatHistoryBrowserView(ui.LayoutView):
                 ui.TextDisplay(_clip(header)),
                 ui.MediaGallery(discord.MediaGalleryItem(media=f"attachment://{filename}", description=diag.card_quote)),
                 ui.TextDisplay(_clip(body)),
-                ui.ActionRow(picker),
+                ui.ActionRow(CombatHistorySelect(player_id, options)),
                 ui.ActionRow(
-                    prev_btn,
-                    next_btn,
+                    CombatHistoryStepButton("prev", player_id, max(0, index - 1), disabled=index <= 0),
+                    CombatHistoryStepButton("next", player_id, min(len(events) - 1, index + 1), disabled=index >= len(events) - 1),
                     CombatAutopsyButton(event_id),
                     CombatLootButton(event_id, len((event.get("Victim") or {}).get("Inventory") or []) or None),
                     ui.Button(label="Killboard", style=discord.ButtonStyle.link, url=kill_url(event_id)),
@@ -1172,41 +1436,14 @@ class CombatHistoryBrowserView(ui.LayoutView):
             )
         )
 
-    async def _jump(self, interaction: discord.Interaction, new_index: int) -> None:
-        await interaction.response.defer()
-        cfg = self.bot.store.get_guild_config(interaction.guild_id)
-        event = await self.bot.tracking.enrich_combat(self.events[new_index], enable_silver=cfg.enable_silver)
-        self.events[new_index] = event
-        diag = diagnose_combat(event, self.bot.settings.players, roast_level=cfg.roast_level)
-        png = await self.bot.cards.build_combat(event, diag)
-        filename = f"hist-{event['EventId']}.png"
-        view = CombatHistoryBrowserView(self.bot, self.player_id, self.events, new_index, diag, filename)
-        file = discord.File(BytesIO(png), filename=filename)
-        try:
-            await interaction.edit_original_response(view=view, attachments=[file])
-        finally:
-            file.close()
-
-    def _make_step(self, target: int):
-        async def _cb(interaction: discord.Interaction) -> None:
-            await self._jump(interaction, target)
-
-        return _cb
-
-    async def _on_pick(self, interaction: discord.Interaction) -> None:
-        raw = interaction.data.get("values", ["0"])[0] if isinstance(interaction.data, dict) else "0"
-        await self._jump(interaction, int(raw))
-
 
 class BattleBrowserLayoutView(ui.LayoutView):
     def __init__(self, bot: Botmeh, reports: list[dict], *, filter_name: str | None = None):
-        super().__init__(timeout=300)
-        self.bot = bot
-        self.reports = reports[:12]
-
+        super().__init__(timeout=None)
+        shown = reports[:12]
         lines = []
         options = []
-        for report in self.reports:
+        for report in shown:
             date = discord.utils.format_dt(parse_time(report["start"]), "d")
             names = ", ".join(discord.utils.escape_markdown(st["name"]) for st in report["participants"].values())
             lines.append(
@@ -1232,42 +1469,16 @@ class BattleBrowserLayoutView(ui.LayoutView):
             )
         ]
         if options:
-            select = ui.Select(placeholder="Selecciona una batalla para abrir su Sala de Guerra...", options=options)
-            select.callback = self._on_select
             items.append(ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-            items.append(ui.ActionRow(select))
+            items.append(ui.ActionRow(BattleBrowserSelect(options)))
         self.add_item(ui.Container(*items, accent_colour=_accent("#7fb4f7")))
-
-    async def _on_select(self, interaction: discord.Interaction) -> None:
-        raw = interaction.data.get("values", [""])[0] if isinstance(interaction.data, dict) else ""
-        if not raw.isdigit():
-            return
-        battle_id = int(raw)
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            report = await self.bot.tracking.get_battle_report(battle_id)
-        except AlbionError:
-            await interaction.followup.send("No pude abrir la Sala de Guerra para esta batalla.", ephemeral=True)
-            return
-        cfg = self.bot.store.get_guild_config(interaction.guild_id)
-        diag = diagnose_battle(report, self.bot.settings.players, roast_level=cfg.roast_level, enable_tourist_alert=cfg.enable_tourist_alert)
-        png = await self.bot.cards.build_battle(report, diag)
-        filename = f"batalla-{battle_id}.png"
-        view = BattleLayoutView(report, self.bot.settings.players, diag, filename, self.bot.emoji_bank, include_poll=cfg.enable_polls)
-        file = discord.File(BytesIO(png), filename=filename)
-        try:
-            await interaction.followup.send(view=view, file=file, ephemeral=True)
-        finally:
-            file.close()
 
 
 class CommandCenterLayoutView(ui.LayoutView):
-    """Interactive all-in-one Botmeh HQ launched by /panel."""
+    """Interactive all-in-one Botmeh HQ launched by /panel (100% statelessly persistent)."""
 
     def __init__(self, bot: Botmeh, guild_id: int | None, *, gold_price: int | None = None):
-        super().__init__(timeout=300)
-        self.bot = bot
-        self.guild_id = guild_id
+        super().__init__(timeout=None)
         cfg = bot.store.get_guild_config(guild_id)
         combat_ch = bot.store.channel_id(guild_id, "combat") if guild_id else None
         battle_ch = bot.store.channel_id(guild_id, "battle") if guild_id else None
@@ -1289,22 +1500,6 @@ class CommandCenterLayoutView(ui.LayoutView):
             f"**Batallas:** {f'<#{battle_ch}>' if battle_ch else '`Sin asignar`'}"
         )
 
-        player_select = ui.Select(
-            placeholder="🔍 Abrir expediente visual instantáneo de un jugador...",
-            options=[
-                discord.SelectOption(label=name, value=pid, description="Ver radiografía forense, arquetipo y veredicto")
-                for pid, name in bot.settings.players.items()
-            ][:25],
-        )
-        player_select.callback = self._on_pick_player
-
-        btn_salon = ui.Button(label="Salón de Infamia", emoji="🏆", style=discord.ButtonStyle.primary)
-        btn_battles = ui.Button(label="Últimas Batallas", emoji="⚔️", style=discord.ButtonStyle.secondary)
-        btn_zvz = ui.Button(label="ZvZ 30d", emoji="📊", style=discord.ButtonStyle.secondary)
-        btn_salon.callback = self._open_salon
-        btn_battles.callback = self._open_battles
-        btn_zvz.callback = self._open_zvz
-
         self.add_item(
             ui.Container(
                 ui.Section(
@@ -1316,58 +1511,12 @@ class CommandCenterLayoutView(ui.LayoutView):
                 ),
                 ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small),
                 ui.TextDisplay(f"{channels_line}\n{status_ansi}"),
-                ui.ActionRow(player_select),
-                ui.ActionRow(btn_salon, btn_battles, btn_zvz),
+                ui.ActionRow(PanelPlayerSelect(bot.settings.players)),
+                ui.ActionRow(
+                    PanelActionButton("salon"),
+                    PanelActionButton("battles"),
+                    PanelActionButton("zvz"),
+                ),
                 accent_colour=_accent("#fbbf24"),
             )
         )
-
-    async def _on_pick_player(self, interaction: discord.Interaction) -> None:
-        pid = interaction.data.get("values", [""])[0] if isinstance(interaction.data, dict) else ""
-        if pid not in self.bot.settings.players:
-            return
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        try:
-            profile = await self.bot.albion.player_profile(pid)
-        except AlbionError:
-            await interaction.followup.send("Gameinfo no respondió para este jugador.", ephemeral=True)
-            return
-        zvz_rows = {r["id"]: r for r in self.bot.tracking.squad_battle_summary(30)}
-        history = self.bot.store.player_recent_combats(pid, limit=12)
-        weapons = []
-        for ev in history:
-            side = ev["Killer"] if (ev.get("Killer") or {}).get("Id") == pid else ev["Victim"]
-            mh = ((side.get("Equipment") or {}).get("MainHand") or {}).get("Type")
-            if mh:
-                weapons.append(mh)
-        cfg = self.bot.store.get_guild_config(interaction.guild_id)
-        diag = diagnose_profile(profile, zvz_rows.get(pid), weapons, roast_level=cfg.roast_level)
-        png = await self.bot.cards.build_dossier(profile, diag, battle_summary=zvz_rows.get(pid), recent_weapons=weapons)
-        filename = f"expediente-{pid}.png"
-        view = DossierLayoutView(profile, diag, filename, self.bot.emoji_bank)
-        file = discord.File(BytesIO(png), filename=filename)
-        try:
-            await interaction.followup.send(view=view, file=file, ephemeral=True)
-        finally:
-            file.close()
-
-    async def _open_salon(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        view, file = await build_squad_board_response(self.bot, mode="career", days=30)
-        try:
-            await interaction.followup.send(view=view, file=file, ephemeral=True)
-        finally:
-            file.close()
-
-    async def _open_zvz(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        view, file = await build_squad_board_response(self.bot, mode="zvz", days=30)
-        try:
-            await interaction.followup.send(view=view, file=file, ephemeral=True)
-        finally:
-            file.close()
-
-    async def _open_battles(self, interaction: discord.Interaction) -> None:
-        reports = self.bot.tracking.recent_battles(datetime.now(timezone.utc) - BATTLE_HISTORY)
-        view = BattleBrowserLayoutView(self.bot, reports)
-        await interaction.response.send_message(view=view, ephemeral=True)

@@ -3,6 +3,7 @@ import logging
 import re
 from collections import OrderedDict
 from datetime import datetime
+from pathlib import Path
 from statistics import median
 from time import monotonic
 from urllib.parse import quote, urlsplit
@@ -22,6 +23,13 @@ AODP_API = "https://west.albion-online-data.com/api/v2/stats"
 PRICE_LOCATIONS = "Caerleon,Bridgewatch,Fort Sterling,Lymhurst,Martlock,Thetford,Brecilien"
 PRICE_TTL_SECONDS = 1800
 PROFILE_TTL_SECONDS = 300
+HOST_CONCURRENCY = {
+    "gameinfo.albiononline.com": 5,
+    "render.albiononline.com": 8,
+    "albionbattles.com": 6,
+    "api.albionbb.com": 5,
+    "west.albion-online-data.com": 4,
+}
 logger = logging.getLogger(__name__)
 
 
@@ -355,49 +363,74 @@ def compact_profile(data: dict) -> dict:
 
 
 class AlbionClient:
-    def __init__(self, session: aiohttp.ClientSession | None):
+    def __init__(self, session: aiohttp.ClientSession | None, *, icon_cache_dir: Path | None = None):
         self.session = session
+        self.icon_cache_dir = icon_cache_dir
+        if icon_cache_dir is not None:
+            icon_cache_dir.mkdir(parents=True, exist_ok=True)
         self.paused_until: dict[str, float] = {}
         self.icons: OrderedDict[tuple[str, int], bytes] = OrderedDict()
         self.price_cache: dict[tuple[str, int], tuple[float, int]] = {}
         self.gold_cache: tuple[float, int] | None = None
         self.profile_cache: dict[str, tuple[float, dict]] = {}
+        self._semaphores: dict[str, asyncio.Semaphore] = {}
 
-    async def _get(self, url: str, params: dict | None = None, *, icon: bool = False, timeout_seconds: float | None = None):
+    def _host_semaphore(self, host: str) -> asyncio.Semaphore:
+        sem = self._semaphores.get(host)
+        if sem is None:
+            sem = asyncio.Semaphore(HOST_CONCURRENCY.get(host, 6))
+            self._semaphores[host] = sem
+        return sem
+
+    async def _get(
+        self,
+        url: str,
+        params: dict | None = None,
+        *,
+        icon: bool = False,
+        timeout_seconds: float | None = None,
+    ):
         host = urlsplit(url).netloc
+        sem = self._host_semaphore(host)
         error = None
         for attempt in range(2):
             if monotonic() < self.paused_until.get(host, 0):
                 raise AlbionError(f"{host} pidió esperar por límite de solicitudes.")
             try:
-                total = timeout_seconds if timeout_seconds is not None else (8 if icon else 18)
-                timeout = aiohttp.ClientTimeout(total=total, sock_connect=5)
-                headers = {"Accept": "image/png" if icon else "application/json"}
-                async with self.session.get(url, params=params, headers=headers, timeout=timeout) as response:
-                    if response.status == 404:
-                        raise AlbionNotFound(f"{host} devolvió HTTP 404 para {response.url.path}.")
-                    if response.status == 429:
-                        try:
-                            delay = max(1, float(response.headers.get("Retry-After", 60)))
-                        except ValueError:
-                            delay = 60
-                        self.paused_until[host] = monotonic() + delay
-                        raise AlbionError(f"{host} devolvió HTTP 429. Pausa de {delay:g} s.")
-                    if response.status >= 500:
-                        error = f"HTTP {response.status}"
-                    elif response.status != 200:
-                        raise AlbionError(f"{host} devolvió HTTP {response.status} para {response.url.path}.")
-                    elif icon:
-                        result = await response.read()
-                        if result.startswith(b"\x89PNG\r\n\x1a\n"):
-                            return result
-                        raise AlbionError(f"{host} no devolvió un PNG.")
-                    else:
-                        return await response.json(content_type=None)
-            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                async with sem:
+                    total = timeout_seconds if timeout_seconds is not None else (14 if icon else 24)
+                    timeout = aiohttp.ClientTimeout(
+                        total=total,
+                        sock_connect=min(8.0, total),
+                        sock_read=max(8.0, total - 3.0),
+                    )
+                    headers = {"Accept": "image/png" if icon else "application/json"}
+                    async with self.session.get(url, params=params, headers=headers, timeout=timeout) as response:
+                        if response.status == 404:
+                            raise AlbionNotFound(f"{host} devolvió HTTP 404 para {response.url.path}.")
+                        if response.status == 429:
+                            try:
+                                delay = max(1, float(response.headers.get("Retry-After", 60)))
+                            except ValueError:
+                                delay = 60
+                            self.paused_until[host] = monotonic() + delay
+                            raise AlbionError(f"{host} devolvió HTTP 429. Pausa de {delay:g} s.")
+                        if response.status >= 500:
+                            error = f"HTTP {response.status}"
+                        elif response.status != 200:
+                            raise AlbionError(f"{host} devolvió HTTP {response.status} para {response.url.path}.")
+                        elif icon:
+                            result = await response.read()
+                            if result.startswith(b"\x89PNG\r\n\x1a\n"):
+                                return result
+                            raise AlbionError(f"{host} no devolvió un PNG.")
+                        else:
+                            return await response.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError, ValueError) as exc:
+                # Compatible con Python 3.10 (donde asyncio.TimeoutError no hereda de TimeoutError)
                 error = str(exc) or type(exc).__name__
             if attempt == 0:
-                await asyncio.sleep(1)
+                await asyncio.sleep(1.2)
         raise AlbionError(f"{host} no respondió correctamente para {urlsplit(url).path} ({error}).")
 
     async def _list(self, url: str, params: dict | None = None) -> list[dict]:
@@ -414,7 +447,12 @@ class AlbionClient:
         cached = self.profile_cache.get(player_id)
         if not force and cached and now - cached[0] < PROFILE_TTL_SECONDS:
             return cached[1]
-        data = await self._get(f"{GAMEINFO}/players/{player_id}")
+        try:
+            data = await self._get(f"{GAMEINFO}/players/{player_id}")
+        except AlbionError:
+            if cached:
+                return cached[1]
+            raise
         if not isinstance(data, dict) or not data.get("Id"):
             raise AlbionError(f"Gameinfo devolvió un perfil inválido para {player_id}.")
         profile = compact_profile(data)
@@ -489,7 +527,7 @@ class AlbionClient:
         if self.session is None:
             return None
         try:
-            rows = await self._get(f"{AODP_API}/gold.json", {"count": 1}, timeout_seconds=6)
+            rows = await self._get(f"{AODP_API}/gold.json", {"count": 1}, timeout_seconds=7)
             if isinstance(rows, list) and rows and int(rows[0].get("price") or 0) > 0:
                 price = int(rows[0]["price"])
                 self.gold_cache = (now, price)
@@ -526,7 +564,7 @@ class AlbionClient:
                     rows = await self._get(
                         f"{AODP_API}/prices/{joined}.json",
                         {"locations": PRICE_LOCATIONS},
-                        timeout_seconds=7,
+                        timeout_seconds=8,
                     )
                 except AlbionError as exc:
                     logger.debug("Precios AODP no disponibles (%s)", exc)
@@ -622,6 +660,12 @@ class AlbionClient:
             "item_prices": {f"{k[0]}|{k[1]}": v for k, v in prices.items()},
         }
 
+    def _icon_disk_path(self, item_type: str, quality: int) -> Path | None:
+        if self.icon_cache_dir is None:
+            return None
+        safe_name = item_type.replace("@", "_e")
+        return self.icon_cache_dir / f"{safe_name}_q{quality}.png"
+
     async def item_icon(self, item_type: str, quality: int) -> bytes | None:
         if not re.fullmatch(r"[A-Z0-9_]+(?:@[0-4])?", item_type):
             return None
@@ -630,18 +674,34 @@ class AlbionClient:
         if key in self.icons:
             self.icons.move_to_end(key)
             return self.icons[key]
+        disk_path = self._icon_disk_path(item_type, q)
+        if disk_path is not None and disk_path.exists():
+            try:
+                raw = disk_path.read_bytes()
+                if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                    self.icons[key] = raw
+                    if len(self.icons) > 512:
+                        self.icons.popitem(last=False)
+                    return raw
+            except OSError:
+                pass
         if self.session is None:
             return None
         try:
             data = await self._get(
                 f"{RENDER}/{quote(item_type, safe='@')}.png",
-                {"size": 100, "quality": q},
+                {"size": 110, "quality": q},
                 icon=True,
             )
-        except AlbionError as exc:
+        except Exception as exc:
             logger.debug("Icono de %s no disponible (%s)", item_type, exc)
             return None
         self.icons[key] = data
         if len(self.icons) > 512:
             self.icons.popitem(last=False)
+        if disk_path is not None:
+            try:
+                disk_path.write_bytes(data)
+            except OSError:
+                pass
         return data

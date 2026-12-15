@@ -76,8 +76,15 @@ def combat_ansi_telemetry(event: dict, diag: CombatDiagnosis) -> str:
         gold_str = f" (≈ {gold_eq} oro)" if gold_eq else ""
         bag_str = f" · Mochila {fmt_compact(bag)}" if bag > 0 else ""
         lines.append(f"{ANSI_YELLOW}SILVER  {ANSI_RESET} Pérdida ~{fmt_compact(loss)}{bag_str}{gold_str}")
+    short_meter = (
+        "HUMILLACIÓN"
+        if diag.outcome == "death"
+        else "DRAMA"
+        if diag.outcome == "betrayal"
+        else "RESPETO"
+    )
     lines.append(
-        f"{score_col}{diag.meh_label[:12]:<12}{ANSI_RESET} {ansi_bar(diag.meh_score / 100, 14, score_col)} {score_col}{diag.meh_score}/100{ANSI_RESET}"
+        f"{score_col}{short_meter:<11}{ANSI_RESET} {ansi_bar(diag.meh_score / 100, 14, score_col)} {score_col}{diag.meh_score}/100{ANSI_RESET}"
     )
     return "```ansi\n" + "\n".join(lines) + "\n```"
 

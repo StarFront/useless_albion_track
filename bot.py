@@ -78,9 +78,10 @@ class Botmeh(commands.Bot):
 async def run(settings: Settings) -> None:
     store = Store(settings.database)
     try:
-        connector = aiohttp.TCPConnector(limit=24, limit_per_host=8, ttl_dns_cache=300)
-        async with aiohttp.ClientSession(connector=connector, headers={"User-Agent": "Botmeh/2.0"}) as session:
-            async with Botmeh(settings, store, AlbionClient(session)) as bot:
+        connector = aiohttp.TCPConnector(limit=48, limit_per_host=16, ttl_dns_cache=300)
+        icon_dir = settings.database.parent / "icons"
+        async with aiohttp.ClientSession(connector=connector, headers={"User-Agent": "Botmeh/2.1"}) as session:
+            async with Botmeh(settings, store, AlbionClient(session, icon_cache_dir=icon_dir)) as bot:
                 await bot.start(settings.token)
     finally:
         store.close()
