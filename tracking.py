@@ -1,8 +1,9 @@
 import asyncio
 import logging
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
-from albion import AlbionClient, AlbionError, combat_ids, combat_time, compact_combat, parse_time
+from albion import AlbionClient, AlbionError, AlbionNotFound, combat_ids, combat_time, compact_combat, parse_time
 from config import Settings
 from storage import Store
 
@@ -43,7 +44,8 @@ class Tracking:
 
     def save_combat(self, event: dict) -> None:
         event_id = int(event["EventId"])
-        if not self.store.get("combat", event_id):
+        existing = self.store.get("combat", event_id)
+        if not existing or "Participants" not in existing:
             self.store.record("combat", event_id, combat_time(event), compact_combat(event))
 
     async def recover_combat(
@@ -113,22 +115,164 @@ class Tracking:
                 raise result
 
     async def latest_combat(self, player_id: str) -> dict | None:
+        events = await self.player_combat_history(player_id, limit=1)
+        return events[0] if events else None
+
+    async def player_combat_history(self, player_id: str, *, limit: int = 15) -> list[dict]:
         lists, failed = await self.player_combat(player_id)
-        events = [event for rows in lists for event in rows if player_id in combat_ids(event)]
-        if failed:
+        by_id: dict[int, dict] = {}
+        for rows in lists:
+            for event in rows:
+                if player_id in combat_ids(event):
+                    compacted = compact_combat(event)
+                    by_id[compacted["EventId"]] = compacted
+                    self.store.record("combat", compacted["EventId"], combat_time(compacted), compacted)
+        if failed and not by_id:
             try:
                 rows = await self.client.archive_combat_page(self.settings.players[player_id], 1)
-                for row in rows[:3]:
-                    if events and combat_time(row) <= max(map(combat_time, events)):
-                        break
+                for row in rows[: min(5, limit)]:
                     event = await self.client.archive_combat_detail(int(row["EventId"]))
                     if player_id in combat_ids(event):
-                        events.append(event)
-                        break
+                        compacted = compact_combat(event)
+                        by_id[compacted["EventId"]] = compacted
+                        self.store.record("combat", compacted["EventId"], combat_time(compacted), compacted)
             except AlbionError:
-                if not events:
+                if not by_id:
+                    stored = self.store.player_recent_combats(player_id, limit=limit)
+                    if stored:
+                        return stored
                     raise
-        return compact_combat(max(events, key=combat_time)) if events else None
+        for stored in self.store.player_recent_combats(player_id, limit=limit * 2):
+            by_id.setdefault(int(stored["EventId"]), stored)
+        ordered = sorted(by_id.values(), key=combat_time, reverse=True)
+        return ordered[:limit]
+
+    async def get_combat_event(self, event_id: int) -> dict | None:
+        saved = self.store.get("combat", event_id)
+        if saved and "Participants" in saved:
+            return saved
+        if hasattr(self.client, "combat_event"):
+            try:
+                raw = await self.client.combat_event(event_id)
+                compacted = compact_combat(raw)
+                self.store.record("combat", event_id, combat_time(compacted), compacted)
+                return compacted
+            except AlbionError:
+                return saved
+        return saved
+
+    async def enrich_combat(self, event: dict, *, enable_silver: bool = True) -> dict:
+        if not enable_silver or event.get("Valuation") or not hasattr(self.client, "valuate_combat"):
+            return event
+        try:
+            valuation = await self.client.valuate_combat(event)
+            enriched = dict(event)
+            enriched["Valuation"] = valuation
+            return enriched
+        except Exception as exc:
+            logger.debug("No se pudo valorizar combate #%s (%s)", event.get("EventId"), exc)
+            return event
+
+    async def get_battle_report(self, battle_id: int) -> dict:
+        report = self.store.get("battle", battle_id)
+        if report is not None and "guilds" in report:
+            return report
+        try:
+            fetched = await self.client.archived_battle(battle_id, self.settings.players)
+            self.store.record("battle", battle_id, parse_time(fetched["end"]), fetched)
+            return fetched
+        except AlbionError as archive_error:
+            if report is not None:
+                return report
+            try:
+                fetched = await self.client.gameinfo_battle(battle_id, self.settings.players)
+                return fetched
+            except AlbionNotFound:
+                if not isinstance(archive_error, AlbionNotFound):
+                    raise archive_error
+                raise
+
+    def compute_streak(self, player_id: str, current_event: dict | None = None) -> dict:
+        history = self.store.player_recent_combats(player_id, limit=40)
+        if current_event is not None:
+            eid = int(current_event["EventId"])
+            if not any(int(item["EventId"]) == eid for item in history):
+                history.insert(0, current_event)
+            history.sort(key=combat_time, reverse=True)
+
+        kill_streak = 0
+        death_streak = 0
+        for ev in history:
+            is_killer = (ev.get("Killer") or {}).get("Id") == player_id
+            is_victim = (ev.get("Victim") or {}).get("Id") == player_id
+            if is_victim and not is_killer:
+                if kill_streak > 0:
+                    break
+                death_streak += 1
+            elif is_killer:
+                if death_streak > 0:
+                    break
+                kill_streak += 1
+
+        kills = sum(1 for ev in history if (ev.get("Killer") or {}).get("Id") == player_id)
+        deaths = sum(1 for ev in history if (ev.get("Victim") or {}).get("Id") == player_id)
+        nemesis = Counter(
+            (ev.get("Killer") or {}).get("Name")
+            for ev in history
+            if (ev.get("Victim") or {}).get("Id") == player_id and (ev.get("Killer") or {}).get("Name")
+        )
+        return {
+            "kill_streak": kill_streak,
+            "death_streak": death_streak,
+            "recent_kills": kills,
+            "recent_deaths": deaths,
+            "nemesis": nemesis.most_common(1)[0] if nemesis else None,
+        }
+
+    def squad_battle_summary(self, days: int = 30) -> list[dict]:
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        reports = self.recent_battles(since)
+        summary = []
+        for player_id, name in self.settings.players.items():
+            rows = [r["participants"][player_id] for r in reports if player_id in r["participants"]]
+            kills = sum(row["kills"] for row in rows)
+            deaths = sum(row["deaths"] for row in rows)
+            assists = sum(row.get("assists", 0) for row in rows)
+            damage = sum(row.get("damage", 0) for row in rows)
+            healing = sum(row.get("healing", 0) for row in rows)
+            fame = sum(row.get("fame", 0) for row in rows)
+            ips = [row["ip"] for row in rows if row.get("ip")]
+            roles = Counter(row["role"] for row in rows if row.get("role"))
+            weapons = Counter(row["weapon"] for row in rows if row.get("weapon"))
+            tourist_battles = sum(
+                1
+                for row in rows
+                if row["kills"] == 0
+                and row["deaths"] == 0
+                and row.get("damage", 0) == 0
+                and row.get("healing", 0) == 0
+            )
+            guild = next((row["guild"] for row in rows if row.get("guild")), None)
+            summary.append(
+                {
+                    "id": player_id,
+                    "name": name,
+                    "guild": guild,
+                    "battles": len(rows),
+                    "kills": kills,
+                    "deaths": deaths,
+                    "assists": assists,
+                    "damage": damage,
+                    "healing": healing,
+                    "fame": fame,
+                    "avg_ip": round(sum(ips) / len(ips)) if ips else 0,
+                    "top_role": roles.most_common(1)[0][0] if roles else None,
+                    "top_weapon": weapons.most_common(1)[0][0] if weapons else None,
+                    "tourist_battles": tourist_battles,
+                }
+            )
+        summary.sort(key=lambda row: (row["battles"], row["kills"] + row["assists"], row["damage"] + row["healing"]), reverse=True)
+        return summary
 
     async def collect_battles(self) -> None:
         now = datetime.now(timezone.utc)

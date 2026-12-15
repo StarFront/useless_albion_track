@@ -32,9 +32,9 @@ def archived_battle(battle_id, when):
         "totalKills": 12,
         "completeness": "complete",
         "participants": [
-            {"id": "a", "name": "Alfa", "kills": 2, "deaths": 0, "damage": "4684"},
-            {"id": "b", "name": "Beta", "kills": 0, "deaths": 0, "healing": "22091", "assists": 4},
-            {"id": "c", "name": "Gamma", "kills": 1, "deaths": 2},
+            {"id": "a", "name": "Alfa", "kills": 2, "deaths": 0, "damage": "4684", "role": "melee"},
+            {"id": "b", "name": "Beta", "kills": 0, "deaths": 0, "healing": "22091", "assists": 4, "role": "healer"},
+            {"id": "c", "name": "Gamma", "kills": 1, "deaths": 2, "role": "ranged"},
         ],
     }
 
@@ -176,7 +176,9 @@ class TrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(channel.send.await_count, 2)
         first, second = channel.send.await_args_list
         self.assertEqual(first.kwargs["nonce"], second.kwargs["nonce"])
-        self.assertEqual(second.kwargs["embed"].title, "Batalla #2")
+        sent_view = second.kwargs["view"]
+        self.assertTrue(sent_view.has_components_v2())
+        self.assertIn("Batalla #2", str(sent_view.to_components()))
         restarted = Store(self.path)
         try:
             bot.store = restarted

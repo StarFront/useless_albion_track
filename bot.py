@@ -9,9 +9,11 @@ from PIL import Image
 
 from albion import AlbionClient, AlbionError
 from config import Settings
+from emojis import EmojiBank
 from killcard import KillCards
 from storage import Store
 from tracking import Tracking
+from views import PERSISTENT_DYNAMIC_ITEMS, SimpleNoticeLayout
 
 
 logger = logging.getLogger(__name__)
@@ -32,9 +34,12 @@ class Botmeh(commands.Bot):
         self.albion = albion
         self.tracking = Tracking(settings, albion, store)
         self.cards = KillCards(albion, settings.background, settings.players)
+        self.emoji_bank = EmojiBank(settings.background)
         self.tree.on_error = self.on_app_command_error
 
     async def setup_hook(self) -> None:
+        self.add_dynamic_items(*PERSISTENT_DYNAMIC_ITEMS)
+        await self.emoji_bank.sync(self)
         await self.load_extension("cogs.activity")
         guild_id = self.settings.guild_id
         if guild_id is not None:
@@ -43,34 +48,38 @@ class Botmeh(commands.Bot):
             synced = await self.tree.sync(guild=guild)
         else:
             synced = await self.tree.sync()
-        logger.info("Registrados %s grupos de comandos.", len(synced))
+        logger.info("Registrados %s comandos/grupos en Discord.", len(synced))
 
     async def on_ready(self) -> None:
-        logger.info("Conectado a Discord como %s. Siguiendo %s jugadores.", self.user, len(self.settings.players))
+        logger.info("Conectado a Discord como %s. Auditando %s jugadores.", self.user, len(self.settings.players))
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ) -> None:
         original = getattr(error, "original", error)
         if isinstance(error, app_commands.MissingPermissions):
-            text = "Necesitas el permiso Gestionar servidor para configurar los canales."
+            title = "Permiso insuficiente"
+            text = "Necesitas el permiso **Gestionar servidor** para tocar la configuración de Botmeh."
         elif isinstance(original, AlbionError):
             logger.warning("Consulta de Discord: %s", original)
-            text = "La fuente de Albion no respondió. Intenta de nuevo en unos minutos."
+            title = "Albion sin respuesta"
+            text = "La API de Albion Américas no respondió a tiempo. Intenta de nuevo en unos momentos."
         else:
             logger.error("Error en un comando de Discord.", exc_info=original)
-            text = "No pude completar el comando. El error quedó en el registro del bot."
+            title = "Fallo interno del Tribunal"
+            text = "No pude completar la acción. El incidente quedó en el registro del bot."
+        view = SimpleNoticeLayout(title, text, accent="#fb7185")
         if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True)
+            await interaction.followup.send(view=view, ephemeral=True)
         else:
-            await interaction.response.send_message(text, ephemeral=True)
+            await interaction.response.send_message(view=view, ephemeral=True)
 
 
 async def run(settings: Settings) -> None:
     store = Store(settings.database)
     try:
-        connector = aiohttp.TCPConnector(limit=20, limit_per_host=6, ttl_dns_cache=300)
-        async with aiohttp.ClientSession(connector=connector, headers={"User-Agent": "Botmeh/1.0"}) as session:
+        connector = aiohttp.TCPConnector(limit=24, limit_per_host=8, ttl_dns_cache=300)
+        async with aiohttp.ClientSession(connector=connector, headers={"User-Agent": "Botmeh/2.0"}) as session:
             async with Botmeh(settings, store, AlbionClient(session)) as bot:
                 await bot.start(settings.token)
     finally:
